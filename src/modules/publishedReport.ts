@@ -15,7 +15,9 @@ import {
   searchPublishedVersion,
   updateToPublished,
   type FullTextOutcome,
+  type FullTextResult,
 } from "./publishedVersions";
+import { describeTransfer } from "./annotationTransfer";
 
 const MENU_ID = `${config.addonRef}-find-published`;
 const REPORT_URL = `chrome://${config.addonRef}/content/published.xhtml`;
@@ -74,17 +76,26 @@ interface Report {
 }
 
 const CONFIRM =
-  "Update {n} to the published version? Item type, fields and authors are replaced with the published metadata. Attachments, notes, tags and collections are kept, the arXiv ID is kept in Extra, and a note records the previous metadata. If the published version is already in the library, the two are merged. Then the published full text is looked up, as Find Full Text does; a PDF you have and its annotations are never replaced by a different document.";
+  "Update {n} to the published version? Item type, fields and authors are replaced with the published metadata. Attachments, notes, tags and collections are kept, the arXiv ID is kept in Extra, and a note records the previous metadata. If the published version is already in the library, the two are merged. Then the published full text is looked up, as Find Full Text does, and added next to the PDF you have, which is never changed or removed; its annotations are copied to the new PDF wherever their text is found.";
 
 /** What to say after the full-text lookup, per outcome. */
 const FULL_TEXT: Record<FullTextOutcome, string> = {
   added: "Published full text added.",
-  replaced:
-    "Published full text added; the annotations of the previous PDF were moved to it.",
   same: "The published full text is the PDF already attached.",
-  kept: "Published full text added next to the previous PDF, which was kept (different document).",
+  kept: "Published full text added next to the previous PDF, which was kept.",
   none: "No published full text found.",
 };
+
+function describeFullText(result: FullTextResult) {
+  const lines = [FULL_TEXT[result.outcome]];
+  for (const transfer of result.transfers) {
+    lines.push(describeTransfer(transfer));
+  }
+  if (result.transferError) {
+    lines.push(`Could not copy the annotations: ${result.transferError}`);
+  }
+  return lines.join(" ");
+}
 
 /** Open the report for the selected items; resolves once it is shown. */
 export async function openReport(mainWin: Window, items: Zotero.Item[]) {
@@ -160,7 +171,7 @@ function render(report: Report) {
       doc,
       "p",
       "pinakes-insights-note",
-      "Searches dblp.org by the title of each selected item, one request at a time, and accepts only clear matches (same title, plausible year, shared authors). DBLP covers computer science only. Nothing is changed until you press Update selected and confirm; if the published version is already in the library, the two are merged, and the published full text is then looked up as Find Full Text does, keeping the annotations of any PDF you have.",
+      "Searches dblp.org by the title of each selected item, one request at a time, and accepts only clear matches (same title, plausible year, shared authors). DBLP covers computer science only. Nothing is changed until you press Update selected and confirm; if the published version is already in the library, the two are merged, and the published full text is then looked up as Find Full Text does and added next to any PDF you have, copying its annotations where their text is found.",
     ),
   );
   const controls = h(doc, "div", "pinakes-toolbar");
@@ -342,7 +353,7 @@ async function applyAction(report: Report) {
       note.textContent = `${updated} Looking for the published full text…`;
       check.checked = false;
       const fullText = await addPublishedFullText(row.item);
-      note.textContent = `${updated} ${FULL_TEXT[fullText]}`;
+      note.textContent = `${updated} ${describeFullText(fullText)}`;
     } catch (e) {
       failed++;
       log(`Update failed for item ${row.item.id}`, e);

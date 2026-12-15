@@ -8,6 +8,10 @@ import { config } from "../../package.json";
 import { importReference, resolveTarget } from "../../src/modules/importer";
 import { findInLibrary, getPaperId } from "../../src/modules/library";
 import { applyPaperOrder, referencesFromPdf } from "../../src/modules/pdf";
+import {
+  transferAnnotations,
+  transferPlans,
+} from "../../src/modules/annotationTransfer";
 import { openReport } from "../../src/modules/publishedReport";
 import {
   addPublishedFullText,
@@ -680,7 +684,7 @@ describe("published versions in DBLP", function () {
     let other: Zotero.Item | undefined;
     try {
       attachments.addAvailableFile = async () => downloaded;
-      assert.equal(await addPublishedFullText(item), "same");
+      assert.equal((await addPublishedFullText(item)).outcome, "same");
 
       // A different document is added next to the one you have.
       other = await importPDF(
@@ -689,7 +693,7 @@ describe("published versions in DBLP", function () {
         "%PDF-1.4\n1 0 obj<</Type/Catalog/ViewerPreferences 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
       );
       attachments.addAvailableFile = async () => other!;
-      assert.equal(await addPublishedFullText(item), "kept");
+      assert.equal((await addPublishedFullText(item)).outcome, "kept");
     } finally {
       attachments.addAvailableFile = original;
     }
@@ -755,5 +759,225 @@ describe("published versions in DBLP", function () {
     } finally {
       report.win.close();
     }
+  });
+});
+
+/**
+ * A one-page PDF with a line of Helvetica text per entry: 12 pt, 16 pt
+ * apart, the first baseline at y = 704 (line n at 720 - 16 n).
+ */
+function textPDF(lines: string[]) {
+  const content = `BT /F1 12 Tf 72 720 Td 16 TL ${lines
+    .map((line) => `(${line}) '`)
+    .join(" ")} ET`;
+  const objects = [
+    "<</Type/Catalog/Pages 2 0 R>>",
+    "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+    `<</Length ${content.length}>>stream\n${content}\nendstream`,
+    "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj${body}endobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  pdf += offsets
+    .map((o) => `${String(o).padStart(10, "0")} 00000 n \n`)
+    .join("");
+  pdf += `trailer<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`;
+  return pdf;
+}
+
+describe("transferring annotations to a new PDF", function () {
+  const OLD = [
+    "Pinakes annotation transfer test document.",
+    "Deep networks learn useful representations of the input.",
+    "We evaluate the method on three public benchmarks.",
+    "Results show a consistent improvement over baselines.",
+  ];
+  const NEW = [
+    "Pinakes annotation transfer test document.",
+    "This line was added in the published version.",
+    "Deep networks learn useful representations of the input.",
+    "We evaluate the method on four public benchmarks.",
+    "Results show a consistent improvement over baselines.",
+  ];
+
+  async function attachPDF(parentID: number, name: string, lines: string[]) {
+    const file = Zotero.getTempDirectory().clone();
+    file.append(`${name}.pdf`);
+    await Zotero.File.putContentsAsync(file, textPDF(lines));
+    return Zotero.Attachments.importFromFile({
+      file,
+      parentItemID: parentID,
+      title: name,
+    });
+  }
+
+  async function annotate(attachment: Zotero.Item, json: Record<string, any>) {
+    return (Zotero.Annotations as any).saveFromJSON(attachment, {
+      key: (Zotero as any).DataObjectUtilities.generateKey(),
+      color: "#ffd400",
+      comment: "",
+      pageLabel: "1",
+      sortIndex: "00000|000000|00000",
+      ...json,
+    });
+  }
+
+  it("copies what it finds, leaves the rest on the old PDF and never repeats", async function () {
+    this.timeout(120_000);
+    const item = new Zotero.Item("journalArticle");
+    item.setField("title", "Annotation transfer test");
+    await item.saveTx();
+    const old = await attachPDF(item.id, `pinakes-old-${item.key}`, OLD);
+    const fresh = await attachPDF(item.id, `pinakes-new-${item.key}`, NEW);
+
+    await annotate(old, {
+      type: "highlight",
+      text: OLD[1],
+      comment: "key idea",
+      position: { pageIndex: 0, rects: [[72, 685, 380, 700]] },
+      tags: [{ name: "important" }],
+    });
+    await annotate(old, {
+      type: "underline",
+      text: "We evaluate the method on three public benchmarks",
+      position: { pageIndex: 0, rects: [[72, 669, 350, 684]] },
+    });
+    await annotate(old, {
+      type: "highlight",
+      text: "This sentence is in neither version of the paper.",
+      position: { pageIndex: 0, rects: [[72, 600, 300, 612]] },
+    });
+    // A note next to the start of the last line (baseline 656).
+    await annotate(old, {
+      type: "note",
+      comment: "check the baselines",
+      position: { pageIndex: 0, rects: [[72, 640, 94, 662]] },
+    });
+
+    const plans = transferPlans([item]);
+    assert.lengthOf(plans, 1);
+    assert.equal(plans[0].target.id, fresh.id, "the newest PDF receives");
+    assert.deepEqual(
+      plans[0].sources.map((s) => s.id),
+      [old.id],
+    );
+
+    const tabs = Zotero.getMainWindow().Zotero_Tabs.numTabs;
+    const result = await transferAnnotations(old, fresh);
+    assert.equal(result.copied, 3);
+    assert.equal(result.present, 0);
+    assert.lengthOf(result.notFound, 1);
+    assert.match(result.notFound[0].annotationText, /neither version/);
+    assert.equal(
+      Zotero.getMainWindow().Zotero_Tabs.numTabs,
+      tabs,
+      "the reader tabs it opened are closed",
+    );
+
+    const copies = fresh.getAnnotations();
+    const byType = (type: string) =>
+      copies.find((a) => a.annotationType === type)!;
+    const position = (a: Zotero.Item) => JSON.parse(a.annotationPosition);
+
+    // The highlighted line moved down one line: baseline 688 → 672.
+    const highlight = byType("highlight");
+    assert.equal(highlight.annotationText, OLD[1]);
+    assert.equal(highlight.annotationComment, "key idea");
+    assert.isTrue(highlight.hasTag("important"));
+    const [hx1, hy1, , hy2] = position(highlight).rects[0];
+    assert.approximately(hx1, 72, 2);
+    assert.isBelow(hy1, 672);
+    assert.isAbove(hy2, 672 + 6);
+    assert.isBelow(hy2, 688);
+
+    // Reworded ("three" → "four"), still found, on the fourth line now.
+    const underline = byType("underline");
+    const [, uy1, , uy2] = position(underline).rects[0];
+    assert.isBelow(uy1, 656);
+    assert.isAbove(uy2, 656 + 6);
+
+    // The note moved down with its line, 16 points.
+    const note = byType("note");
+    assert.equal(note.annotationComment, "check the baselines");
+    const [nx1, ny1] = position(note).rects[0];
+    assert.approximately(nx1, 72, 1);
+    assert.approximately(ny1, 624, 1);
+
+    // The old PDF keeps all its annotations.
+    assert.isFalse(old.deleted);
+    assert.lengthOf(old.getAnnotations(), 4);
+
+    const again = await transferAnnotations(old, fresh);
+    assert.equal(again.copied, 0);
+    assert.equal(again.present, 3);
+    assert.lengthOf(fresh.getAnnotations(), 3);
+  });
+
+  it("copies them when the published full text is a new PDF", async function () {
+    this.timeout(120_000);
+    const item = new Zotero.Item("journalArticle");
+    item.setField("title", "Published full text transfer test");
+    await item.saveTx();
+    const old = await attachPDF(item.id, `pinakes-pre-${item.key}`, OLD);
+    await annotate(old, {
+      type: "highlight",
+      text: OLD[3],
+      position: { pageIndex: 0, rects: [[72, 653, 380, 668]] },
+    });
+    const holder = new Zotero.Item("journalArticle");
+    await holder.saveTx();
+    const published = await attachPDF(
+      holder.id,
+      `pinakes-pub-${item.key}`,
+      NEW,
+    );
+
+    const attachments = Zotero.Attachments as any;
+    const original = attachments.addAvailableFile;
+    let result;
+    try {
+      attachments.addAvailableFile = async () => {
+        published.parentID = item.id;
+        await published.saveTx();
+        return published;
+      };
+      result = await addPublishedFullText(item);
+    } finally {
+      attachments.addAvailableFile = original;
+    }
+    assert.equal(result.outcome, "kept");
+    assert.lengthOf(result.transfers, 1);
+    assert.equal(result.transfers[0].copied, 1);
+    assert.isFalse(old.deleted, "the previous PDF is never removed");
+    assert.lengthOf(old.getAnnotations(), 1);
+    assert.lengthOf(published.getAnnotations(), 1);
+  });
+
+  it("offers the command for an item with two PDFs only", async function () {
+    const item = new Zotero.Item("journalArticle");
+    item.setField("title", "Annotation transfer menu test");
+    await item.saveTx();
+    const first = await attachPDF(item.id, `pinakes-a-${item.key}`, OLD);
+    assert.lengthOf(transferPlans([item]), 0);
+    const second = await attachPDF(item.id, `pinakes-b-${item.key}`, NEW);
+    // Selecting the two PDFs: the newest receives.
+    const [plan] = transferPlans([second, first]);
+    assert.equal(plan.target.id, second.id);
+
+    const pane = Zotero.getMainWindow().ZoteroPane as any;
+    await pane.selectItem(item.id);
+    await pane.buildItemContextMenu();
+    const entry = Zotero.getMainWindow().document.querySelector(
+      '#zotero-itemmenu [data-l10n-id="pinakes-transfer-annotations"]',
+    ) as XULElement | null;
+    assert.exists(entry);
+    assert.isFalse(entry!.hidden);
   });
 });

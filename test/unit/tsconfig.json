@@ -16,6 +16,7 @@
     "bibliography.test.ts",
     "citations.test.ts",
     "ordering.test.ts",
-    "dblp.test.ts"
+    "dblp.test.ts",
+    "annotationMatch.test.ts"
   ]
 }

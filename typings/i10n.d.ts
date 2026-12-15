@@ -4,6 +4,7 @@
 // @ts-nocheck
 export type FluentMessageId =
   | 'pinakes-find-published'
+  | 'pinakes-transfer-annotations'
   | 'pref-about'
   | 'pref-citation-popups'
   | 'pref-citation-popups-help'

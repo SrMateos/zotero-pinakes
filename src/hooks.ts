@@ -5,6 +5,10 @@ import {
   registerCitationPopups,
   unregisterCitationPopups,
 } from "./modules/citationPopups";
+import {
+  registerTransferMenu,
+  unregisterTransferMenu,
+} from "./modules/annotationTransfer";
 import { invalidateLibraryIndex } from "./modules/library";
 import {
   registerItemMenu,
@@ -41,6 +45,7 @@ async function onStartup() {
 
   registerSection();
   registerItemMenu();
+  registerTransferMenu();
 
   // Items added, edited or trashed anywhere change what is "in library".
   notifierID = Zotero.Notifier.registerObserver(
@@ -103,6 +108,7 @@ function onShutdown(): void {
   if (marksTimer) clearTimeout(marksTimer);
   unregisterSection();
   unregisterItemMenu();
+  unregisterTransferMenu();
   for (const win of Zotero.getMainWindows()) void onMainWindowUnload(win);
   addon.data.alive = false;
   delete (Zotero as unknown as Record<string, unknown>)[config.addonInstance];
