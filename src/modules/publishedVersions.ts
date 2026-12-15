@@ -6,6 +6,11 @@
  */
 import { log } from "../utils/log";
 import {
+  itemPDFs,
+  transferAnnotations,
+  type TransferResult,
+} from "./annotationTransfer";
+import {
   findPublishedVersion,
   parseSparql,
   sparqlQuery,
@@ -318,39 +323,14 @@ export async function updateToPublished(
 // ---------------------------------------------------------------------------
 
 /** What happened to the published full text. */
-export type FullTextOutcome = "added" | "replaced" | "same" | "kept" | "none";
+export type FullTextOutcome = "added" | "same" | "kept" | "none";
 
-/** The PDFs attached to the item, trashed ones aside. */
-function attachedPDFs(item: Zotero.Item) {
-  return item
-    .getAttachments()
-    .map((id) => Zotero.Items.get(id))
-    .filter((a): a is Zotero.Item => !!a && a.isPDFAttachment() && !a.deleted);
-}
-
-/**
- * Zotero's "same document" check for PDFs: a hash of the most common words
- * in the text. In Zotero 8+ it lives in mergeItems.mjs; Zotero 7 keeps it
- * on Items. Either way, a PDF without text (a scan) is not comparable.
- */
-async function textHash(attachment: Zotero.Item): Promise<string | null> {
-  try {
-    const { hashAttachmentText } = ChromeUtils.importESModule(
-      "chrome://zotero/content/mergeItems.mjs",
-    ) as { hashAttachmentText?: (a: Zotero.Item) => Promise<string | null> };
-    if (hashAttachmentText) return await hashAttachmentText(attachment);
-  } catch {
-    // Not this Zotero version.
-  }
-  const legacy = (Zotero.Items as any)._hashAttachmentText;
-  if (typeof legacy === "function") {
-    try {
-      return await legacy.call(Zotero.Items, attachment);
-    } catch {
-      // Same as above: no text to compare.
-    }
-  }
-  return null;
+export interface FullTextResult {
+  outcome: FullTextOutcome;
+  /** Annotations copied from each previous PDF that had any. */
+  transfers: TransferResult[];
+  /** Why copying the annotations failed, if it did. */
+  transferError?: string;
 }
 
 async function sameFile(a: Zotero.Item, b: Zotero.Item) {
@@ -363,28 +343,6 @@ async function sameFile(a: Zotero.Item, b: Zotero.Item) {
   }
 }
 
-async function sameDocument(a: Zotero.Item, b: Zotero.Item) {
-  const [left, right] = [await textHash(a), await textHash(b)];
-  return !!left && left === right;
-}
-
-/**
- * The rest of the checks Zotero's item merge makes before combining two
- * PDFs: different link modes stay apart, and a file with annotations
- * embedded in the PDF is never trashed in favour of another one.
- */
-async function safeToMerge(old: Zotero.Item, file: Zotero.Item) {
-  if (old.isImportedAttachment() !== file.isImportedAttachment()) return false;
-  if (old.isLinkedFileAttachment() !== file.isLinkedFileAttachment())
-    return false;
-  try {
-    return !(await old.hasEmbeddedAnnotations());
-  } catch {
-    // Could not tell: be safe and keep both.
-    return false;
-  }
-}
-
 /**
  * Look for the published full text, as Zotero's "Find Full Text" does
  * (the DOI page, the item's URL, open-access copies, the user's own
@@ -392,17 +350,17 @@ async function safeToMerge(old: Zotero.Item, file: Zotero.Item) {
  *
  * - the very same file: it is dropped and the attachment already there is
  *   kept, annotations included;
- * - a different file with the same text: the entry replaces the old PDF,
- *   which is trashed after its annotations move to the new one;
- * - a different document: it is added next to the old PDF, which keeps
- *   its annotations.
+ * - a different file: it is added next to the previous PDFs, which are
+ *   never changed or removed, and their annotations are copied to it
+ *   wherever their text is found.
  *
- * Never throws: a failed lookup or download must not undo the update.
+ * Never throws: a failed lookup, download or copy must not undo the update.
  */
 export async function addPublishedFullText(
   item: Zotero.Item,
-): Promise<FullTextOutcome> {
-  const before = attachedPDFs(item);
+): Promise<FullTextResult> {
+  const before = itemPDFs(item);
+  const result: FullTextResult = { outcome: "none", transfers: [] };
   let added: Zotero.Item | false;
   try {
     // Find Full Text: addAvailableFile() on Zotero 8+, the alias
@@ -410,13 +368,13 @@ export async function addPublishedFullText(
     const attachments = Zotero.Attachments as any;
     const download =
       attachments.addAvailableFile ?? attachments.addAvailablePDF;
-    if (!download) return "none";
+    if (!download) return result;
     added = await download.call(attachments, item);
   } catch (error) {
     log(`Full-text lookup failed for item ${item.id}`, error);
-    return "none";
+    return result;
   }
-  if (!added) return "none";
+  if (!added) return result;
   const file = added;
 
   for (const old of before) {
@@ -425,23 +383,25 @@ export async function addPublishedFullText(
         file.deleted = true;
         await file.save();
       });
-      return "same";
+      result.outcome = "same";
+      return result;
     }
   }
-  for (const old of before) {
-    if (!(await sameDocument(old, file))) continue;
-    if (!(await safeToMerge(old, file))) continue;
-    // Same text, so the annotations stay on the right pages.
-    await Zotero.DB.executeTransaction(async () => {
-      // Zotero 10 takes options here; Zotero 7 a boolean.
-      await (Zotero.Items.moveChildItems as any)(old, file, {
-        includeTrashed: true,
-      });
-      old.deleted = true;
-      await old.save();
-    });
-    log(`Replaced the PDF of item ${item.id} with the published full text`);
-    return "replaced";
+  if (!before.length) {
+    result.outcome = "added";
+    return result;
   }
-  return before.length ? "kept" : "added";
+  result.outcome = "kept";
+  if (!file.isPDFAttachment()) return result;
+  for (const old of before) {
+    if (!old.getAnnotations().some((a) => !a.deleted)) continue;
+    try {
+      result.transfers.push(await transferAnnotations(old, file));
+    } catch (error) {
+      log(`Could not copy the annotations of item ${old.id}`, error);
+      result.transferError =
+        error instanceof Error ? error.message : String(error);
+    }
+  }
+  return result;
 }

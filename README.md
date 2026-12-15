@@ -30,6 +30,10 @@ sends no telemetry.
   **Pinakes: find published versions…** to find their published versions in
   DBLP. See
   [Finding published versions](#finding-published-versions).
+- **Annotations follow new PDF versions.** When an item has a newer PDF
+  (the published version, a revised arXiv version), Pinakes copies the
+  annotations of the old PDF to it, wherever their text is found. See
+  [Transferring annotations to a new PDF](#transferring-annotations-to-a-new-pdf).
 - **PDF fallback.** If no API has the references, Pinakes reads the
   bibliography from the PDF and resolves each entry through Crossref.
 - **Citation popups (experimental).** In the reader, hovering a marker such
@@ -112,10 +116,41 @@ Zotero's **Find Full Text** does (publisher page, open-access copies,
 your own resolvers):
 
 - with no PDF, the published one is attached;
-- with a PDF that is the same document (Zotero's text check), the new
-  file replaces it and the annotations move over to the new attachment;
-- with a PDF that is a different document (an arXiv version, say), both
-  are kept and the old one keeps its annotations untouched.
+- with the very same file, nothing is added;
+- with a different PDF (an arXiv version, say), the published one is added
+  next to it and the old PDF's annotations are copied to it, as described
+  in [Transferring annotations to a new PDF](#transferring-annotations-to-a-new-pdf).
+  The old PDF is never changed or removed.
+
+## Transferring annotations to a new PDF
+
+When a paper has a new version, you can keep reading the new PDF without
+redoing your highlights. Pinakes copies the annotations of the old PDF to
+the new one:
+
+- **Highlights and underlines** are placed where their text is in the new
+  PDF. The comparison ignores case, accents, spacing, punctuation,
+  hyphenation and page layout, and tolerates small rewording in longer
+  passages (up to about 15% of the text). A passage found more than once is
+  placed on the occurrence nearest to its old page; if that does not settle
+  it, the passage is not copied.
+- **Notes, text boxes, images and drawings** move with the text next to
+  them in the old PDF.
+- Comments, colours and tags are kept.
+- **Annotations whose text is not found are not copied.** They stay on the
+  old PDF, which is never changed or removed, so what is left there is
+  what you may want to redo by hand. Delete the old PDF yourself when you
+  no longer need it.
+
+It runs on its own after **Update selected** in
+[Finding published versions](#finding-published-versions). For any other
+case, select an item with two or more PDFs, right-click and choose
+**Pinakes: transfer annotations to the newest PDF**: the PDF added to
+Zotero last receives the annotations of the others. Selecting two PDFs of
+the same item works too. Running it again copies nothing twice.
+
+To read the page text, Pinakes opens each PDF in a background reader tab
+and closes it afterwards; nothing is sent over the network.
 
 ## Where imported items go
 
@@ -166,6 +201,8 @@ Pinakes itself contacts only these hosts:
   _Find Full Text_ resolvers for it, which contact Zotero's open-access
   service, doi.org, the item's URL and, if you configured them, your own
   resolvers. No request is made when you only run the DBLP check.
+- **Annotation transfer.** Copying annotations to a new PDF makes no
+  request: the text comes from the PDFs on disk, through Zotero's reader.
 - **Open.** It opens the DOI or arXiv page in your browser.
 
 Nothing else is sent anywhere. Rate limits (HTTP 429) and server errors
@@ -229,16 +266,17 @@ File…**.
 
 Modules in `src/modules/`:
 
-| Module                                                  | Responsibility                                                    |
-| ------------------------------------------------------- | ----------------------------------------------------------------- |
-| `section.ts`                                            | Item pane section: rendering, filter, import and batch import     |
-| `loader.ts`                                             | Cache → APIs → paper order → PDF fallback pipeline                |
-| `sources.ts`                                            | Semantic Scholar and OpenAlex clients, retry and backoff          |
-| `pdf.ts`, `bibliography.ts`, `ordering.ts`              | PDF bibliography, Crossref resolution, paper order                |
-| `library.ts`, `importer.ts`, `selectionGuard.ts`        | Library matching, import target and translation                   |
-| `citations.ts`, `citationPopups.ts`                     | Citation markers and reader popups                                |
-| `dblp.ts`, `publishedVersions.ts`, `publishedReport.ts` | Published versions in DBLP: matching, update, merge and full text |
-| `identifiers.ts`, `cache.ts`, `dom.ts`                  | Shared helpers                                                    |
+| Module                                                  | Responsibility                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------ |
+| `section.ts`                                            | Item pane section: rendering, filter, import and batch import      |
+| `loader.ts`                                             | Cache → APIs → paper order → PDF fallback pipeline                 |
+| `sources.ts`                                            | Semantic Scholar and OpenAlex clients, retry and backoff           |
+| `pdf.ts`, `bibliography.ts`, `ordering.ts`              | PDF bibliography, Crossref resolution, paper order                 |
+| `library.ts`, `importer.ts`, `selectionGuard.ts`        | Library matching, import target and translation                    |
+| `citations.ts`, `citationPopups.ts`                     | Citation markers and reader popups                                 |
+| `dblp.ts`, `publishedVersions.ts`, `publishedReport.ts` | Published versions in DBLP: matching, update, merge and full text  |
+| `annotationMatch.ts`, `annotationTransfer.ts`           | Copying annotations to a new PDF version: matching and the command |
+| `identifiers.ts`, `cache.ts`, `dom.ts`                  | Shared helpers                                                     |
 
 ### Continuous integration
 
